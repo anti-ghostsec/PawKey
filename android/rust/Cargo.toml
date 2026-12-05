@@ -1,6 +1,6 @@
 [package]
 name = "pawkey-ffi"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "pawkey-core for PawKey on Android: bindings for Kotlin (UniFFI)"
@@ -27,6 +27,14 @@ codegen-units = 1
 # Symbols stay: the bindings are generated from the library's own metadata.
 strip = "debuginfo"
 opt-level = "s"
+
+# Debug builds stay small: line numbers for backtraces, no full debug info
+# (dependencies get none).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 # Argon2id at 192 MiB is far too slow unoptimised.
 [profile.dev.package.argon2]

@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- HTTPS only, except a sync service on this phone itself: the same rule
-     as pawkey-core's. -->
+     as pawkey-core's. (Through a proxy, PawKey makes the connection itself,
+     in Wire.kt, and pawkey-core's rule is the one that applies: HTTPS, or
+     plain HTTP to this phone or to a .onion, which Tor encrypts.) -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">

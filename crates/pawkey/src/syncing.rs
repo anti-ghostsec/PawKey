@@ -1,10 +1,11 @@
 //! Sync, the window's side: the Sync dialog, the toolbar button, and
 //! running `pawkey_core::sync` off the UI thread over libsoup (as Wisp does).
 //!
-//! Sync runs when the vault is unlocked, after an account is added or
-//! deleted, when the button is clicked, and every minute or two otherwise (a
-//! tiny "has it changed?" request unless something here changed; the
-//! interval varies, so the requests don't keep a beat).
+//! Sync runs a few seconds (a random 5 to 40) after the vault is unlocked
+//! or an account is added or deleted, at once when the button is clicked,
+//! and every minute or two otherwise (a tiny "has it changed?" request
+//! unless something here changed; the interval varies, so the requests
+//! don't keep a beat).
 
 use std::collections::BTreeSet;
 
@@ -67,6 +68,8 @@ impl Soup {
     fn new(proxy: &str) -> Soup {
         let session = soup::Session::new();
         session.set_timeout(30);
+        // The same as PawKey on Android, and as common as can be.
+        session.set_user_agent(sync::USER_AGENT);
         if !proxy.is_empty() {
             session.set_proxy_resolver(Some(&gio::SimpleProxyResolver::new(Some(proxy), &[] as &[&str])));
         }
@@ -149,6 +152,15 @@ impl App {
         }
     }
 
+    /// Syncs after a random few seconds (5 to 40): for syncs set off by
+    /// something done here (unlocking, adding, deleting), so the requests
+    /// aren't timed to what the user does. A lock meanwhile cancels it.
+    pub(super) fn sync_shortly(&self, force: bool) {
+        let a = self.clone();
+        let wait = Duration::from_secs(glib::random_int_range(5, 41) as u64);
+        glib::timeout_add_local_once(wait, move || a.sync_soon(force));
+    }
+
     /// Syncs now, or right after the run that's going. `force`: talk to the
     /// service even if nothing seems to have changed.
     pub(super) fn sync_soon(&self, force: bool) {
@@ -208,6 +220,8 @@ impl App {
                     v.sync.base = out.base.clone();
                     v.sync.last_updated = out.last_updated.clone();
                     v.sync.seq = out.seq;
+                    v.sync.rev = out.rev.clone();
+                    v.sync.deleted = out.deleted.clone();
                     if let Err(e) = v.save() {
                         (v.accounts, v.sync) = before;
                         drop(vault);
@@ -261,7 +275,8 @@ impl App {
     fn turn_sync_off(&self) -> Result<(), String> {
         let mut vault = self.vault.borrow_mut();
         let v = vault.as_mut().ok_or("PawKey is locked.")?;
-        let before = std::mem::take(&mut v.sync);
+        let before = v.sync.clone();
+        v.sync = before.turned_off();
         if let Err(e) = v.save() {
             v.sync = before;
             return Err(format!("Couldn't save: {e}"));
@@ -298,7 +313,8 @@ impl App {
         let service = gtk::Entry::builder().input_hints(PRIVATE_INPUT).text(sync::DEFAULT_SERVICE).build();
         let service_label = gtk::Label::builder().label("Service").xalign(0.0).build();
         service_label.add_css_class("dim");
-        let proxy = proxy_entry("");
+        // The proxy used last time (kept when sync was turned off).
+        let proxy = proxy_entry(&self.vault.borrow().as_ref().map(|v| v.sync.proxy.clone()).unwrap_or_default());
         let proxy_label = gtk::Label::builder().label("Proxy (optional)").xalign(0.0).build();
         proxy_label.add_css_class("dim");
         let new_btn = gtk::Button::with_label("Make a new sync ID");
@@ -469,8 +485,11 @@ impl App {
                 .modal(true)
                 .message("Turn off sync on this computer?")
                 .detail(
-                    "Your accounts stay here. On the service they can stay for your other computers, or be removed: then nobody \
-                     with the sync password can get them from there, and your other computers stop syncing (keeping their accounts).",
+                    "Your accounts stay here. On the service they can stay for your other computers, or be removed: then they're off \
+                     the service's live copy, and your other computers stop syncing (keeping their accounts).\n\n\
+                     Removing can't take back copies already made. If someone else may have the sync password, they may have \
+                     downloaded your accounts already, and the service may keep backups: change the two-factor setup at each site \
+                     (turn it off and on again there) to make what they have useless.",
                 )
                 .buttons(["Cancel", "Turn off", "Turn off and remove them from the service"])
                 .cancel_button(0)

@@ -20,10 +20,14 @@
 //! meanwhile) means pulling again and merging again, as Wisp does.
 //!
 //! One more entry, [`STATE_TITLE`], holds a counter that every upload
-//! raises, a "wiped" mark, and padding. A device refuses data whose counter
-//! is lower than one it has seen (an old copy played back by the service or
-//! someone between), and the padding rounds the data up to 4 KiB steps so
-//! its size doesn't tell how many accounts there are.
+//! raises, a random id for that upload, the uids of recently deleted
+//! accounts, a "wiped" mark, and padding. A device refuses data whose
+//! counter is lower than one it has seen (an old copy played back by the
+//! service or someone between), or that has the same counter as the copy it
+//! last saw but isn't that copy (a service showing devices different
+//! copies). An account deleted on any device is never brought back by a
+//! copy that still has it. The padding rounds the data up to 4 KiB steps
+//! so its size doesn't tell how many accounts there are.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -51,6 +55,9 @@ const ATTEMPTS: usize = 5;
 /// The entry with the counter, the wiped mark and the padding.
 pub const STATE_TITLE: &str = "t_~pawkey sync state~";
 const PAD_TO: usize = 4096;
+/// Deleted accounts remembered (newest kept): enough for years of use,
+/// small enough not to swell the data (about 11 KB at most).
+const MAX_DELETED: usize = 300;
 
 type Cipher = AesGcm<Aes256, U16>;
 pub type Key = Zeroizing<[u8; 32]>;
@@ -74,11 +81,33 @@ pub struct SyncState {
     pub seq: u64,
     /// A SOCKS5 proxy for every sync request (`socks5://127.0.0.1:9050` for
     /// Tor), or empty for the system's own settings. See [`check_proxy`].
+    /// Kept when sync is turned off ([`SyncState::turned_off`]), so setting
+    /// it up again doesn't quietly go direct.
     #[serde(default)]
     pub proxy: String,
+    /// The id of the upload last seen on the service (empty before 0.1.3).
+    #[serde(default)]
+    pub rev: String,
+    /// Uids of accounts deleted on any device, newest last: a copy that
+    /// still has them never brings them back.
+    #[serde(default)]
+    pub deleted: Vec<String>,
+}
+
+impl SyncState {
+    /// Sync off: the login and everything learned from the service go; the
+    /// proxy stays for the next time it's turned on.
+    pub fn turned_off(&self) -> SyncState {
+        SyncState { proxy: self.proxy.clone(), ..Default::default() }
+    }
 }
 
 pub const TOR_PROXY: &str = "socks5://127.0.0.1:9050";
+
+/// The User-Agent every PawKey sends to the sync service: Tor Browser's
+/// (Firefox ESR on Windows), the commonest there is over Tor, and the same
+/// on every platform so the apps can't be told apart.
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
 /// A proxy address as PawKey keeps it: empty (none), or `socks5://host:port`.
 /// SOCKS5 only, so names are looked up by the proxy (by Tor), not here.
@@ -344,19 +373,24 @@ pub fn with_accounts(tree: &Json, accounts: &[Account]) -> Json {
         match node {
             Json::Array(items) => {
                 items.retain_mut(|item| {
+                    // The old state entry: a new one is added after this.
+                    if is_state(item) {
+                        return false;
+                    }
                     if !is_ours(item) {
                         walk(item, wanted, seen);
                         return true;
                     }
-                    let uid = account_of(item).map(|a| a.uid.clone());
-                    match uid.as_deref().and_then(|u| wanted.get(u).map(|a| (u, a))) {
-                        Some((u, a)) if seen.insert(u.to_string()) => {
+                    // Unreadable here (a newer PawKey's entry, say): left as it is.
+                    let Some(uid) = account_of(item).map(|a| a.uid.clone()) else { return true };
+                    match wanted.get(uid.as_str()) {
+                        Some(a) if seen.insert(uid.clone()) => {
                             let id = item["id"].clone();
                             *item = entry_of(a);
                             item["id"] = id;
                             true
                         }
-                        // Gone, a duplicate, or unreadable: removed.
+                        // Gone, or a duplicate: removed.
                         _ => false,
                     }
                 });
@@ -409,8 +443,16 @@ fn is_state(node: &Json) -> bool {
     node["title"].as_str() == Some(STATE_TITLE)
 }
 
-/// The counter and wiped mark in a tree (0 and false without the entry).
-fn state_in(tree: &Json) -> (u64, bool) {
+/// What a tree's state entry says (all empty without one).
+#[derive(Debug, Default)]
+struct Remote {
+    seq: u64,
+    wiped: bool,
+    rev: String,
+    deleted: Vec<String>,
+}
+
+fn state_in(tree: &Json) -> Remote {
     fn find(node: &Json) -> Option<&Json> {
         match node {
             Json::Array(items) => items.iter().find_map(find),
@@ -420,17 +462,42 @@ fn state_in(tree: &Json) -> (u64, bool) {
         }
     }
     let Some(d) = find(tree).and_then(|n| n["description"].as_str()).and_then(|d| serde_json::from_str::<Json>(d).ok()) else {
-        return (0, false);
+        return Remote::default();
     };
-    (d["seq"].as_u64().unwrap_or(0), d["wiped"].as_bool().unwrap_or(false))
+    let deleted = d["deleted"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    Remote {
+        seq: d["seq"].as_u64().unwrap_or(0),
+        wiped: d["wiped"].as_bool().unwrap_or(false),
+        rev: d["rev"].as_str().unwrap_or_default().to_string(),
+        deleted,
+    }
+}
+
+/// A random id for an upload.
+fn new_rev() -> String {
+    crate::totp::new_uid()
+}
+
+/// `known` with `more` added after it (each once), the newest
+/// [`MAX_DELETED`] kept.
+fn remember(known: &[String], more: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for u in known.iter().cloned().chain(more) {
+        if !u.is_empty() && !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    let extra = out.len().saturating_sub(MAX_DELETED);
+    out.drain(..extra);
+    out
 }
 
 /// `tree` (already through [`with_accounts`], which drops the old state
 /// entry) with a new state entry, as text padded to [`PAD_TO`] steps.
-fn sealed_text(mut tree: Json, seq: u64, wiped: bool) -> Zeroizing<String> {
+fn sealed_text(mut tree: Json, seq: u64, rev: &str, deleted: &[String], wiped: bool) -> Zeroizing<String> {
     let id = max_id(&tree) + 1;
     let entry = |pad: usize| {
-        let d = json!({ "seq": seq, "wiped": wiped, "pad": "0".repeat(pad) });
+        let d = json!({ "seq": seq, "rev": rev, "deleted": deleted, "wiped": wiped, "pad": "0".repeat(pad) });
         json!({ "id": id, "title": STATE_TITLE, "url": "about:blank", "description": d.to_string() })
     };
     other_container(&mut tree).push(entry(0));
@@ -448,13 +515,16 @@ pub struct Outcome {
     /// The new `SyncState::base` and `last_updated`.
     pub base: Vec<String>,
     pub last_updated: String,
-    /// The new `SyncState::seq`.
+    /// The new `SyncState::seq`, `rev` and `deleted`.
     pub seq: u64,
+    pub rev: String,
+    pub deleted: Vec<String>,
     /// Whether anything was uploaded.
     pub uploaded: bool,
 }
 
 pub const ROLLED_BACK: &str = "The sync data on the service is older than what this device has already seen: an old copy may have been put back. Nothing was changed. (A device with a PawKey older than 0.1.2 does this too: update it.)";
+pub const FORKED: &str = "The sync data on the service isn't the copy this device last saw, though it claims to be just as new: the service may be showing your devices different copies. Nothing was changed.";
 pub const WIPED: &str = "PawKey's accounts were removed from the service from another device. Nothing was changed here. Turn sync off on this device, or set it up again.";
 
 /// What a failed request says: the status, in PawKey's own words. The
@@ -504,30 +574,46 @@ pub fn sync(t: &dyn Transport, state: &SyncState, key: &[u8; 32], local: &[Accou
         } else {
             serde_json::from_str(&decrypt(key, blob)?).map_err(|e| format!("The sync data isn't valid JSON: {e}"))?
         };
-        let (remote_seq, wiped) = state_in(&tree);
+        let r = state_in(&tree);
         let joining = state.base.is_empty() && state.seq == 0;
-        if wiped && !joining {
+        if r.wiped && !joining {
             return Err(WIPED.into());
         }
-        if !blob.is_empty() && remote_seq < state.seq {
+        if !blob.is_empty() && r.seq < state.seq {
             return Err(ROLLED_BACK.into());
+        }
+        // Same counter as last time, but another copy: two copies made from
+        // one, one shown to each device. (Ids are only compared when both
+        // sides have one: a PawKey before 0.1.3 writes none.)
+        if !blob.is_empty() && r.seq == state.seq && !state.rev.is_empty() && !r.rev.is_empty() && r.rev != state.rev {
+            return Err(FORKED.into());
         }
         let remote = accounts_in(&tree);
         // Nothing on the service at all (new, or emptied there): upload
         // what's here rather than take it as everything deleted.
         let base: &[String] = if blob.is_empty() { &[] } else { &state.base };
-        let merged = merge(local, base, &remote);
+        let (local_uids, remote_uids): (BTreeSet<&str>, BTreeSet<&str>) =
+            (local.iter().map(|a| a.uid.as_str()).collect(), remote.iter().map(|a| a.uid.as_str()).collect());
+        // Deleted here (in base, gone from here) or elsewhere (in base, gone
+        // from the service), or listed as deleted by any device.
+        let gone_here = base.iter().filter(|u| !local_uids.contains(u.as_str())).cloned();
+        let gone_there = base.iter().filter(|u| !remote_uids.contains(u.as_str())).cloned();
+        let deleted = remember(&remember(&state.deleted, r.deleted.iter().cloned()), gone_here.chain(gone_there));
+        // An account deleted anywhere doesn't come back from a copy that
+        // still has it (one held back by the service, say).
+        let mut merged = merge(local, base, &remote);
+        merged.retain(|a| !deleted.contains(&a.uid));
         let base = merged.iter().map(|a| a.uid.clone()).collect();
-        if merged == remote && !wiped && !blob.is_empty() {
-            return Ok(Outcome { accounts: merged, base, last_updated, seq: remote_seq, uploaded: false });
+        if merged == remote && deleted == r.deleted && !r.wiped && !blob.is_empty() {
+            return Ok(Outcome { accounts: merged, base, last_updated, seq: r.seq, rev: r.rev, deleted, uploaded: false });
         }
-        let seq = remote_seq.max(state.seq) + 1;
-        let text = sealed_text(with_accounts(&tree, &merged), seq, false);
+        let (seq, rev) = (r.seq.max(state.seq) + 1, new_rev());
+        let text = sealed_text(with_accounts(&tree, &merged), seq, &rev, &deleted, false);
         let body = json!({ "bookmarks": encrypt(key, &text)?, "lastUpdated": last_updated });
         match t.request("PUT", &url, Some(&body)) {
             Ok(res) => {
                 let (_, last_updated) = sync_data(&res)?;
-                return Ok(Outcome { accounts: merged, base, last_updated, seq, uploaded: true });
+                return Ok(Outcome { accounts: merged, base, last_updated, seq, rev, deleted, uploaded: true });
             }
             // Another device saved in between: pull theirs and merge again.
             Err(e) if e.starts_with("409") => continue,
@@ -537,9 +623,12 @@ pub fn sync(t: &dyn Transport, state: &SyncState, key: &[u8; 32], local: &[Accou
     Err("Sync kept clashing with another device; it'll try again.".into())
 }
 
-/// Removes PawKey's accounts from the service (anything else there stays),
-/// for a sync login that may have fallen into other hands. Other devices
-/// then stop syncing with [`WIPED`], keeping their accounts.
+/// Removes PawKey's accounts from the live copy on the service (anything
+/// else there stays), for a sync login that may have fallen into other
+/// hands. Other devices then stop syncing with [`WIPED`], keeping their
+/// accounts. It can't reach copies already taken: anyone who downloaded
+/// the data before, or the service's own backups, can still open it with
+/// the sync password, so the 2FA secrets in it should be changed.
 pub fn wipe(t: &dyn Transport, state: &SyncState, key: &[u8; 32]) -> Result<(), String> {
     let account = state.account.as_ref().ok_or("Sync is off.")?;
     let url = format!("{}/bookmarks/{}", account.service, account.id);
@@ -551,8 +640,9 @@ pub fn wipe(t: &dyn Transport, state: &SyncState, key: &[u8; 32]) -> Result<(), 
         } else {
             serde_json::from_str(&decrypt(key, blob)?).map_err(|e| format!("The sync data isn't valid JSON: {e}"))?
         };
-        let seq = state_in(&tree).0.max(state.seq) + 1;
-        let text = sealed_text(with_accounts(&tree, &[]), seq, true);
+        let r = state_in(&tree);
+        let seq = r.seq.max(state.seq) + 1;
+        let text = sealed_text(with_accounts(&tree, &[]), seq, &new_rev(), &r.deleted, true);
         let body = json!({ "bookmarks": encrypt(key, &text)?, "lastUpdated": last_updated });
         match t.request("PUT", &url, Some(&body)) {
             Ok(_) => return Ok(()),
@@ -657,6 +747,8 @@ mod tests {
         state.base = out.base;
         state.last_updated = out.last_updated;
         state.seq = out.seq;
+        state.rev = out.rev;
+        state.deleted = out.deleted;
     }
 
     fn issuers(v: &[Account]) -> Vec<&str> {
@@ -842,6 +934,85 @@ mod tests {
         assert_eq!(other[2]["id"], 6);
         assert_eq!(t2[1], tree[1]);
         assert_eq!(with_accounts(&t2, &[]), tree);
+    }
+
+    #[test]
+    fn entries_it_cant_read_are_left_alone() {
+        // A newer PawKey's account, which this one can't read.
+        let newer = json!({ "id": 9, "title": "t_Future", "url": "otpauth://totp/x", "description": "{\"v\":2,\"sealed\":\"...\"}" });
+        let tree = json!([{ "id": 1, "title": "[xbs] Other", "children": [newer.clone()] }]);
+        let g = acc("GitHub");
+        let t1 = with_accounts(&tree, &[g.clone()]);
+        assert_eq!(issuers(&accounts_in(&t1)), ["GitHub"]);
+        assert_eq!(t1[0]["children"][0], newer, "kept, untouched");
+        assert_eq!(with_accounts(&t1, &[]), tree);
+        // The state entry is replaced, not kept beside the new one.
+        let sealed: Json = serde_json::from_str(&sealed_text(t1, 3, "r", &[], false)).unwrap();
+        let again: Json = serde_json::from_str(&sealed_text(with_accounts(&sealed, &[g]), 4, "s", &[], false)).unwrap();
+        let states = again[0]["children"].as_array().unwrap().iter().filter(|n| is_state(n)).count();
+        assert_eq!(states, 1);
+        assert_eq!(state_in(&again).seq, 4);
+    }
+
+    #[test]
+    fn a_copy_shown_to_one_device_only_is_refused() {
+        let t = FakeService::default();
+        let mut account = create_account(&t, "https://sync.test").unwrap();
+        account.password = "pw".into();
+        let key = derive_key(&account);
+        let mut a_state = SyncState { account: Some(account.clone()), ..Default::default() };
+        let mut b_state = a_state.clone();
+        let (mut a, mut b) = (vec![acc("GitHub"), acc("Proton")], Vec::new());
+        run(&t, &mut a_state, &key, &mut a);
+        run(&t, &mut b_state, &key, &mut b);
+        let held_back = t.syncs.borrow()[&account.id].0.clone();
+
+        // A deletes Proton; the service keeps it, but shows B the copy before.
+        a.retain(|x| x.issuer != "Proton");
+        run(&t, &mut a_state, &key, &mut a);
+        assert_eq!(a_state.deleted.len(), 1);
+        let a_copy = t.syncs.borrow()[&account.id].0.clone();
+        t.put_raw(&account.id, held_back);
+        b.push(acc("Bank"));
+        run(&t, &mut b_state, &key, &mut b);
+        assert_eq!(b_state.seq, a_state.seq, "B's copy has the same counter as A's");
+
+        // A is shown B's copy: same counter, another copy. Refused.
+        assert_eq!(sync(&t, &a_state, &key, &a).err().as_deref(), Some(FORKED));
+
+        // Even once the service moves past it, Proton doesn't come back.
+        b.push(acc("Discord"));
+        run(&t, &mut b_state, &key, &mut b);
+        run(&t, &mut a_state, &key, &mut a);
+        assert_eq!(issuers(&a), ["GitHub", "Bank", "Discord"]);
+        // And B learns it was deleted.
+        run(&t, &mut b_state, &key, &mut b);
+        assert_eq!(issuers(&b), ["GitHub", "Bank", "Discord"]);
+        // A's own copy, played back later, is older: refused as before.
+        t.put_raw(&account.id, a_copy);
+        assert_eq!(sync(&t, &a_state, &key, &a).err().as_deref(), Some(ROLLED_BACK));
+    }
+
+    #[test]
+    fn deleted_list_is_kept_short() {
+        let many: Vec<String> = (0..MAX_DELETED + 50).map(|n| format!("{n:032x}")).collect();
+        let kept = remember(&many[..10], many[5..].iter().cloned());
+        assert_eq!(kept.len(), MAX_DELETED);
+        assert_eq!(kept.last(), many.last(), "the newest stay");
+    }
+
+    #[test]
+    fn turning_off_keeps_the_proxy() {
+        let on = SyncState {
+            account: Some(SyncAccount { service: "https://x".into(), id: "i".into(), password: "p".into() }),
+            base: vec!["u".into()],
+            seq: 3,
+            proxy: TOR_PROXY.into(),
+            ..Default::default()
+        };
+        let off = on.turned_off();
+        assert!(off.account.is_none() && off.base.is_empty() && off.seq == 0);
+        assert_eq!(off.proxy, TOR_PROXY);
     }
 
     #[test]

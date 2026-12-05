@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -88,6 +89,23 @@ class MainActivity : Activity() {
 
         /** A tapped otpauth:// link, from [LinkActivity]: in memory only, never in an Intent. */
         @Volatile internal var incomingLink: String? = null
+
+        /**
+         * Keyboards that send what's typed to their makers' servers (cloud
+         * input, "smart" suggestions, sync), where a state can ask for it.
+         * PawKey asks every keyboard not to learn what's typed, but these may
+         * not listen. Matched by the start of the package name (Sogou's phone
+         * makers' build is ...sogouoem, Baidu's ...input_huawei and so on).
+         */
+        private val CLOUD_KEYBOARDS = listOf(
+            "com.sohu.inputmethod.sogou", // Sogou
+            "com.baidu.input", // Baidu
+            "com.iflytek.inputmethod", // iFlytek
+            "com.tencent.qqpinyin", // QQ Pinyin
+            "com.tencent.wetype", // WeChat Keyboard (WeType)
+            "com.huawei.ohos.inputmethod", // Huawei Celia Keyboard
+            "com.google.android.inputmethod.pinyin", // Google Pinyin (old, cloud input)
+        )
     }
 
     private val work = Executors.newSingleThreadExecutor()
@@ -283,6 +301,19 @@ class MainActivity : Activity() {
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
+    /** A warning when the keyboard in use is one that sends what's typed away, else null. */
+    private fun keyboardWarning(): String? {
+        val ime = runCatching { Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) }.getOrNull() ?: return null
+        val pkg = ime.substringBefore('/')
+        if (CLOUD_KEYBOARDS.none { pkg.startsWith(it) }) return null
+        return "⚠ Your keyboard may send what you type to its maker's servers, your PawKey password and setup keys included. " +
+            "Switch to one that works offline (AOSP or FlorisBoard, say) before typing here."
+    }
+
+    private fun LinearLayout.addKeyboardWarning(top: Int) {
+        keyboardWarning()?.let { add(text(it, 14f, p.red), top) }
+    }
+
     private fun errorText() = text("", 14f, p.red).apply { visibility = View.GONE }
 
     private fun TextView.show(msg: String) {
@@ -316,6 +347,7 @@ class MainActivity : Activity() {
             if (creating) "Pick a password for your codes. It can't be recovered, so make it one you'll remember."
             else "Type your password.", 15f, p.dim,
         ).apply { gravity = Gravity.CENTER })
+        root.addKeyboardWarning(12)
         val pw1 = edit("Password", password = true)
         val pw2 = edit("Password again", password = true)
         root.add(pw1, 16)
@@ -361,7 +393,9 @@ class MainActivity : Activity() {
         lastActive = SystemClock.elapsedRealtime()
         showMain()
         pendingLink?.let { pendingLink = null; addDialog(it) }
-        syncSoon(true)
+        // Not at the very moment of unlocking: requests timed to it would
+        // show a network observer when PawKey is opened.
+        syncShortly(true)
     }
 
     private fun wipe() {
@@ -426,6 +460,9 @@ class MainActivity : Activity() {
         syncBtn = barButton("⟳", "Sync now") { syncSoon(true); toast(syncStatus.ifEmpty { "Syncing…" }) }
         barButton("⋮", "Menu") { menu(it) }
         root.addView(bar)
+        keyboardWarning()?.let {
+            root.addView(text(it, 14f, p.red), LinearLayout.LayoutParams(-1, -2).apply { setMargins(px(16), 0, px(16), px(8)) })
+        }
 
         val searchBox = edit("Search")
         searchBox.setText(search)
@@ -514,7 +551,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Delete") { _, _ ->
                 val s = session ?: return@setPositiveButton
                 bg({ s.delete(a.uid) }) { r ->
-                    r.onSuccess { renderList(); toast("Deleted."); syncSoon(false) }.onFailure { toast(message(it)) }
+                    r.onSuccess { renderList(); toast("Deleted."); syncShortly(false) }.onFailure { toast(message(it)) }
                 }
             }
             .open()
@@ -603,7 +640,7 @@ class MainActivity : Activity() {
                     if (t.startsWith("otpauth")) s.addLink(t, iss, nm)
                     else s.addSecret(t, iss, nm, (6 + digits.selectedItemPosition).toUInt(), secs, algorithm)
                 }) { r ->
-                    r.onSuccess { d.dismiss(); renderList(); toast("Added."); syncSoon(false) }.onFailure { err.show(message(it)) }
+                    r.onSuccess { d.dismiss(); renderList(); toast("Added."); syncShortly(false) }.onFailure { err.show(message(it)) }
                 }
             }
         }
@@ -731,6 +768,17 @@ class MainActivity : Activity() {
         refreshSyncButton()
     }
 
+    /**
+     * Syncs after a random 5 to 40 seconds: for syncs set off by something
+     * done here (unlocking, adding, deleting), so the requests aren't timed
+     * to it. Locked meanwhile: nothing happens ([syncSoon] needs a session).
+     */
+    private fun syncShortly(force: Boolean) {
+        val s = session ?: return
+        val wait = 5_000L + java.security.SecureRandom().nextInt(35_000)
+        ui.postDelayed({ if (session === s) syncSoon(force) }, wait)
+    }
+
     private fun syncSoon(force: Boolean) {
         val s = session ?: return
         if (s.syncLogin() == null) return
@@ -771,7 +819,8 @@ class MainActivity : Activity() {
         val service = edit("https://…").apply { setText(defaultSyncService()) }
         v.add(service, 0)
         v.add(text("Proxy (optional)", 13f, p.dim), 12)
-        val proxy = edit("None, or ${torProxy()} for Tor (Orbot)")
+        // The proxy used last time (kept when sync was turned off).
+        val proxy = edit("None, or ${torProxy()} for Tor (Orbot)").apply { setText(s.syncProxy()) }
         v.add(proxy, 0)
         val create = button("Make a new sync ID", primary = true)
         v.add(create)
@@ -862,8 +911,11 @@ class MainActivity : Activity() {
         off.setOnClickListener {
             AlertDialog.Builder(this)
                 .setTitle("Turn off sync on this device?")
-                .setMessage("Your accounts stay here. On the service they can stay for your other devices, or be removed: then nobody " +
-                    "with the sync password can get them from there, and your other devices stop syncing (keeping their accounts).")
+                .setMessage("Your accounts stay here. On the service they can stay for your other devices, or be removed: then they're off " +
+                    "the service's live copy, and your other devices stop syncing (keeping their accounts).\n\n" +
+                    "Removing can't take back copies already made. If someone else may have the sync password, they may have " +
+                    "downloaded your accounts already, and the service may keep backups: change the two-factor setup at each site " +
+                    "(turn it off and on again there) to make what they have useless.")
                 .setNegativeButton("Cancel", null)
                 .setNeutralButton("Turn off and remove") { _, _ ->
                     bg({ s.syncWipe(http); s.syncOff() }) { r ->

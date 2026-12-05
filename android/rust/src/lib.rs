@@ -141,6 +141,12 @@ pub fn password_problem(password: String) -> Option<String> {
     vault::password_problem(&zeroize::Zeroizing::new(password), false)
 }
 
+/// The User-Agent sent to the sync service (the desktop app's too).
+#[uniffi::export]
+pub fn user_agent() -> String {
+    sync::USER_AGENT.to_string()
+}
+
 #[uniffi::export]
 pub fn tor_proxy() -> String {
     sync::TOR_PROXY.to_string()
@@ -355,7 +361,8 @@ impl Session {
     /// Forgets the sync login here; the accounts stay.
     pub fn sync_off(&self) -> Result<(), PawError> {
         self.change(|v| {
-            v.sync = SyncState::default();
+            // The proxy stays, for the next time sync is set up.
+            v.sync = v.sync.turned_off();
             Ok(())
         })?;
         *self.sync_key.lock().unwrap() = None;
@@ -392,6 +399,8 @@ impl Session {
             v.sync.base = out.base;
             v.sync.last_updated = out.last_updated;
             v.sync.seq = out.seq;
+            v.sync.rev = out.rev;
+            v.sync.deleted = out.deleted;
             Ok(changed)
         })
     }

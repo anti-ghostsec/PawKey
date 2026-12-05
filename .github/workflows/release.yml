@@ -133,6 +133,10 @@ jobs:
         with:
           # The version code counts commits.
           fetch-depth: 0
+      # gradlew runs gradle-wrapper.jar, which then checks the pinned Gradle
+      # download: a swapped jar would skip that check. It must be one Gradle
+      # published.
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: Build
         run: |
           set -eu
@@ -154,11 +158,19 @@ jobs:
 
   # Signed with PawKey's Android key (secrets ANDROID_KEYSTORE, base64, and
   # ANDROID_KEYSTORE_PASSWORD) and checked against android/release-cert.sha256,
-  # so each APK installs over the one before. Only the runner image's own
-  # apksigner runs here, next to the key. Without the key, the release
-  # ships without APKs.
+  # so each APK installs over the one before. Only apksigner (build-tools from
+  # Google's SDK repository) runs here, next to the key. Without the key, the
+  # release ships without APKs.
+  #
+  # Only for a v* tag: a run started by hand (from any branch, with any
+  # edits to this file) never reaches the key. The "release" environment
+  # holds the two secrets; give it required reviewers and limit it to v*
+  # tags (Settings → Environments), so nothing is signed without a person
+  # saying yes.
   android-sign:
     needs: android
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:

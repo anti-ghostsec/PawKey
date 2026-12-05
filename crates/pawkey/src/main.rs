@@ -313,6 +313,12 @@ struct Inner {
     last_tick: Cell<Stamp>,
     /// logind's suspend and lock signals, for as long as the window.
     session_signals: RefCell<Vec<gio::SignalSubscription>>,
+    /// The system bus, once connected (Linux): for the sleep inhibitor.
+    system_bus: RefCell<Option<gio::DBusConnection>>,
+    /// While unlocked (Linux): logind waits for this to close before the
+    /// computer suspends, so the lock happens first.
+    #[cfg(target_os = "linux")]
+    sleep_delay: RefCell<Option<std::os::fd::OwnedFd>>,
     sync: syncing::SyncUi,
 }
 
@@ -399,6 +405,11 @@ impl App {
         // The codes.
         let main_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let search = gtk::SearchEntry::builder().placeholder_text("Search").margin_top(12).margin_start(12).margin_end(12).build();
+        // Account names are typed here: no learning by input methods (GTK
+        // 4.14 and later have the setting on search boxes).
+        if search.find_property("input-hints").is_some() {
+            search.set_property("input-hints", PRIVATE_INPUT);
+        }
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .valign(gtk::Align::Start)
@@ -472,6 +483,9 @@ impl App {
             last_active: Cell::new(Stamp::now()),
             last_tick: Cell::new(Stamp::now()),
             session_signals: RefCell::default(),
+            system_bus: RefCell::default(),
+            #[cfg(target_os = "linux")]
+            sleep_delay: RefCell::default(),
             sync: syncing::SyncUi::new(),
         }));
         sync_slot.append(&app.sync.button);
@@ -672,7 +686,51 @@ impl App {
         self.rebuild();
         self.stack.set_visible_child_name("main");
         self.refresh_sync_button();
-        self.sync_soon(true);
+        self.hold_off_sleep();
+        // Not at the very moment of unlocking: requests timed to the unlock
+        // would tell a network observer when PawKey is opened.
+        self.sync_shortly(true);
+    }
+
+    /// Asks logind (Linux) to wait for PawKey before suspending: it then
+    /// locks first. Without this, the computer could freeze before the lock
+    /// ran, keeping the secrets in memory (or in a hibernation image).
+    fn hold_off_sleep(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.sleep_delay.borrow().is_some() {
+                return;
+            }
+            let Some(bus) = self.system_bus.borrow().clone() else { return };
+            let a = self.clone();
+            bus.call_with_unix_fd_list(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Inhibit",
+                Some(&("sleep", "PawKey", "Locking PawKey first", "delay").to_variant()),
+                Some(glib::VariantTy::new("(h)").unwrap()),
+                gio::DBusCallFlags::NONE,
+                -1,
+                gio::UnixFDList::NONE,
+                gio::Cancellable::NONE,
+                move |res| {
+                    let Ok((reply, Some(fds))) = res else { return };
+                    let Some(index) = reply.child_value(0).get::<glib::variant::Handle>() else { return };
+                    let Ok(fd) = fds.get(index.0) else { return };
+                    // Locked again meanwhile: nothing to wait for.
+                    if a.vault.borrow().is_some() {
+                        *a.sleep_delay.borrow_mut() = Some(fd);
+                    }
+                },
+            );
+        }
+    }
+
+    /// Lets the computer suspend without waiting for PawKey (locked).
+    fn let_sleep(&self) {
+        #[cfg(target_os = "linux")]
+        drop(self.sleep_delay.borrow_mut().take());
     }
 
     /// Locks when the screen locks or the screensaver starts, and before the
@@ -712,6 +770,10 @@ impl App {
                 };
                 let subs = vec![lock_on("PrepareForSleep", "org.freedesktop.login1.Manager"), lock_on("Lock", "org.freedesktop.login1.Session")];
                 *a.session_signals.borrow_mut() = subs;
+                *a.system_bus.borrow_mut() = Some(bus.clone());
+                if a.vault.borrow().is_some() {
+                    a.hold_off_sleep();
+                }
             });
         }
     }
@@ -720,10 +782,12 @@ impl App {
         // Dropping the vault wipes its key and every secret.
         *self.vault.borrow_mut() = None;
         // Dialogs too: what's in them (a new account's secret, the sync
-        // password) mustn't outlive the lock.
-        if let Some(gapp) = self.window.application() {
-            for w in gapp.windows() {
-                if w != *self.window.upcast_ref::<gtk::Window>() {
+        // password) mustn't outlive the lock. Every top-level window, not
+        // only those GTK ties to the application (the dialogs aren't).
+        let main: &gtk::Window = self.window.upcast_ref();
+        for w in gtk::Window::list_toplevels() {
+            if let Ok(w) = w.downcast::<gtk::Window>() {
+                if w != *main {
                     w.close();
                 }
             }
@@ -733,6 +797,8 @@ impl App {
         self.list.remove_all();
         // Which keyfiles were used is a secret too: chosen again on unlock.
         self.keyfiles.set(Vec::new());
+        // Nothing left to protect: suspending needn't wait for PawKey.
+        self.let_sleep();
         self.show_locked();
     }
 
@@ -900,7 +966,7 @@ impl App {
             };
             if a.save_or(|v| v.accounts.insert(i, removed.clone())) {
                 a.notify(&format!("Deleted {title}."));
-                a.sync_soon(false);
+                a.sync_shortly(false);
             }
             a.rebuild();
         });
@@ -1061,7 +1127,7 @@ impl App {
             }
             if a.save_or(|v| drop(v.accounts.pop())) {
                 a.notify(&format!("Added {title}."));
-                a.sync_soon(false);
+                a.sync_shortly(false);
                 w2.close();
             }
             a.rebuild();
@@ -1140,7 +1206,7 @@ impl App {
             .wrap(true)
             .xalign(0.0)
             .build();
-        let entry = gtk::Entry::new();
+        let entry = gtk::Entry::builder().input_hints(PRIVATE_INPUT).build();
         let err = error_label();
         content.append(&text);
         content.append(&entry);
@@ -1285,8 +1351,15 @@ mod tests {
         let on_screen = app.rows.borrow()[0].code.text().to_string();
         assert!(on_screen == expect || now() % 30 == 0, "shows {on_screen}, expected {expect}");
 
-        // Lock: secrets gone from the window; a wrong password is refused.
+        // Lock: secrets gone from the window, dialogs closed (the Sync one
+        // can show the sync password); a wrong password is refused.
+        app.sync_dialog();
+        let titled = |t: &str| {
+            gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).any(|w| w.title().as_deref() == Some(t))
+        };
+        assert!(titled("Sync"));
         app.lock();
+        assert!(spin_until(|| !titled("Sync")), "the Sync dialog closes with the lock");
         assert!(app.vault.borrow().is_none() && app.rows.borrow().is_empty());
         assert_eq!(app.stack.visible_child_name().as_deref(), Some("unlock"));
         assert!(!shown(&app.pw2), "one password box when unlocking");

@@ -34,7 +34,11 @@ and a Kotlin app on Android, the way Wisp is built.
   picture of the QR code. For a picture, copy a screenshot to the clipboard
   and click *Paste a QR picture*: don't save it. A saved screenshot keeps
   the account's secret in your pictures folder, and in whatever cloud your
-  pictures go to. If you did save one, delete it once the account is added.
+  pictures go to. Some screenshot tools save every shot whatever you
+  choose: GNOME's (to Pictures/Screenshots) and Windows 11's Snipping Tool
+  (unless *Automatically save screenshots* is off in its settings). If you
+  did save one, delete it once the account is added; pasting the secret
+  key itself leaves no picture at all.
 
 ## Encryption
 
@@ -61,8 +65,10 @@ them, and closes any open dialog. It locks:
 
 - when you click the lock button or press Ctrl+L, or close the window;
 - after 5 minutes without use, counting time the computer spent asleep;
-- on Linux, just before the computer suspends, and when the session locks
-  or the screensaver starts;
+- on Linux, just before the computer suspends (logind waits for PawKey
+  to lock first, so its secrets aren't left in memory or in a
+  hibernation image), and when the session locks or the screensaver
+  starts;
 - on any computer, as soon as it wakes from sleep;
 - on Android, as soon as the screen turns off, and after 5 minutes without
   use or in the background.
@@ -101,11 +107,15 @@ service only stores a blob of random-looking bytes and a date.
   entries whose title starts with `t_`; it never changes anything else, so
   Wisp's bookmarks (`b_`) and logins (`p_`) stay as they are. Keeping 2FA
   in the same place as your passwords does mean one sync password opens
-  both factors, so a sync ID of its own is the safer choice.
-- **When:** on unlocking, after adding or deleting an account, when the
-  sync button in the toolbar is clicked, and every 45 seconds to 2 minutes
-  while unlocked, at random (a tiny "has it changed?" request unless
-  something changed here).
+  both factors, so a sync ID of its own is the safer choice. And if Wisp
+  syncs through Tor, give PawKey the same proxy before connecting: a sync
+  ID used from your own IP address and from Tor ties the two together for
+  the service (and anyone watching it).
+- **When:** a random 5 to 40 seconds after unlocking or after adding or
+  deleting an account (so the requests aren't timed to what you do), at
+  once when the sync button in the toolbar is clicked, and every 45
+  seconds to 2 minutes while unlocked, at random (a tiny "has it
+  changed?" request unless something changed here).
 - **Two computers at once:** accounts are told apart by a random id each
   has, and merged three ways (what's here, what's on the service, and what
   was there last time), so an account added on one computer and another
@@ -121,18 +131,35 @@ service only stores a blob of random-looking bytes and a date.
 - **Old copies:** every upload raises a counter inside the encrypted data,
   and a device refuses data with a lower counter than it has seen. So an
   old copy played back by the service (or by someone between) can't undo
-  what's been added or deleted since.
+  what's been added or deleted since. Each upload also has a random id: a
+  copy with the same counter as the one a device last saw, but another id,
+  is refused too (a service showing two devices different copies). And
+  the uids of deleted accounts travel inside the data (the newest 300), so
+  an account deleted on any device never comes back from a copy that still
+  has it.
+- **Newer versions:** entries this PawKey can't read (written by a newer
+  one, say) are left on the service as they are, never removed.
 - **Size:** the data is padded to 4 KiB steps, so its size doesn't say how
   many accounts there are.
 - **Through Tor or a proxy:** the Sync box takes a SOCKS5 proxy,
-  `socks5://127.0.0.1:9050` for Tor (Orbot on Android). Names are looked up
-  through the proxy too. Without one, sync uses the system's proxy
-  settings, which is usually a direct connection. A `.onion` sync service
-  works through Tor.
+  `socks5://127.0.0.1:9050` for Tor (Orbot on Android). The service's name
+  is handed to the proxy and looked up there (by Tor), never by this
+  device's DNS: on Android, PawKey makes the proxied connection itself, as
+  Android's own HTTP may look the name up first. Without a proxy, sync
+  uses the system's proxy settings, which is usually a direct connection.
+  A `.onion` sync service works through Tor (on Android it needs the
+  proxy set). Turning sync off keeps the proxy, and setting sync up again
+  starts with it filled in, so a new sync ID isn't made over a direct
+  connection by mistake.
 - **If the sync login may be in other hands** (a lost phone, say):
   *Turn off sync… → Turn off and remove them from the service* takes
-  PawKey's accounts off the service (anything else stored with that sync
-  ID stays). Your other devices then stop syncing and keep their accounts.
+  PawKey's accounts off the service's live copy (anything else stored with
+  that sync ID stays). Your other devices then stop syncing and keep their
+  accounts. Removing can't take back copies already made: whoever has the
+  login may have downloaded the data already, and the service may keep
+  backups, and those still open with the sync password. So also change
+  the two-factor setup at each site (turn it off and on again there, and
+  add the new one to PawKey), which makes the old secrets useless.
   Then make a new sync ID and set it up on each device. xBrowserSync has no
   way to change a sync ID's password or delete it, so a new ID is how a
   login is replaced.
@@ -213,7 +240,11 @@ The same vault format, codes and sync as the desktop, in an app of its own:
   or in the background; open pop-ups close with it. Screenshots and screen
   recording of PawKey are blocked, its pop-ups and the camera scanner
   included. Keyboards are asked not to learn what's typed, and autofill
-  services are kept out.
+  services are kept out. Keyboards may ignore that, so PawKey warns (on
+  the lock screen and above the list) when the keyboard in use is one
+  known to send what's typed to its maker's servers (Sogou, Baidu,
+  iFlytek, QQ, WeChat, Huawei Celia and others): switch to one that works
+  offline before typing your password or a setup key.
 - A tapped `otpauth://` link is passed to PawKey in memory, so Android
   doesn't keep it (secret included) with its list of recent apps. The
   browser's history may still have it: clear it there.
@@ -253,10 +284,14 @@ The same vault format, codes and sync as the desktop, in an app of its own:
 - Someone watching the network can tell when PawKey is unlocked with sync
   on (it checks every minute or two), though not what changed. Padding and
   random timing hide how many accounts there are and the rhythm, not that.
+  Use Tor (the proxy) to keep the service from seeing your IP address.
 - The sync service's certificate isn't pinned: the system's certificate
   authorities are trusted. Everything sent is end-to-end encrypted anyway;
-  a fake service could only withhold data or play back old copies, which
-  PawKey refuses.
+  a fake service can play back old copies or show devices different
+  copies, which PawKey refuses, and can withhold updates, which looks the
+  same as nothing having changed.
+- A device setting sync up for the first time takes whatever the service
+  holds (it has nothing to compare it with).
 - PawKey doesn't hide what it is: its name and icon show in the app list,
   and its files are named after it.
 - Downloads can be checked through GitHub's signed build provenance
@@ -287,8 +322,14 @@ without the key, the release ships without them.
 The release workflow keeps that key away from build code. The jobs that
 build (running Gradle plugins, Rust build scripts and cargo-ndk) get no
 secrets and a read-only token. A separate job, on a fresh runner, signs
-the APKs with the runner image's own `apksigner` and runs nothing from the
-build, and only the publishing job can write to the release. The Gradle
+the APKs with `apksigner` (build-tools from Google's SDK repository) and
+runs nothing from the build, and only the publishing job can write to the
+release. Signing runs only for a `v*` tag, never for a run started by hand,
+and in the `release` environment: keep the two secrets there (not as
+repository secrets), and give it required reviewers and a `v*` tag rule
+under Settings → Environments, so nothing is signed without a person
+approving it. `gradle-wrapper.jar` is checked against Gradle's published
+ones on every push. The Gradle
 download is pinned by its checksum (`distributionSha256Sum`), and every
 plugin and library Gradle fetches is checked against
 `android/gradle/verification-metadata.xml`. After changing a Gradle
