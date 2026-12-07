@@ -173,8 +173,33 @@ vault is lost or the password forgotten. Back the vault up by copying
 is typed it writes random bytes over the vault and removes it. There's no
 other way in.
 
-The menu has *Sync…*, a *Dark theme* switch (on by default) and *Change
+The menu has *Sync…*, *Import from Authy…*, a *Dark theme* switch (on by default) and *Change
 password or keyfiles…*. `pawkey --vault PATH` opens a vault somewhere else.
+
+### Moving over from Authy
+
+Authy (Twilio's app) has no export, and since 2024 its desktop app and the
+old "log in as another device" tricks no longer work. What does work:
+
+1. **Ask Twilio for your data.** Email Twilio's privacy team asking for a
+   copy of your Authy data (a GDPR access request, citing articles 15 and
+   20), with your Authy phone number. They check it's you and, a few weeks
+   later, send a CSV of your tokens (`name, encrypted_seed, salt, iv`). The
+   secrets in it are locked with your **Authy backup password**, the one
+   Authy asked for when you turned on backups.
+2. In PawKey, open the menu, *Import from Authy…*, choose the CSV and type
+   the backup password. PawKey decrypts the secrets itself, on the device;
+   nothing is sent anywhere.
+3. Check that a code or two works, then delete the CSV.
+
+PawKey also reads the token list Authy's servers send the app (the JSON
+with `authenticator_tokens`, for anyone who catches it with a proxy) and,
+on a **rooted** phone, Authy's own file
+`/data/data/com.authy.authy/shared_prefs/com.authy.storage.tokens.authenticator.xml`,
+which holds the secrets already decrypted (no password needed). Accounts
+that are already in PawKey aren't added twice. Tokens of Authy's own (7
+digits, for sites that use Authy's app directly rather than a QR code) come
+in as 7-digit, 10-second codes.
 
 ## Setting up
 
@@ -227,6 +252,8 @@ The same vault format, codes and sync as the desktop, in an app of its own:
 - Google Authenticator's "export accounts" QR codes
   (`otpauth-migration://`) can't be read yet: add each account from its own
   setup code.
+- The Authy import is tested against secrets encrypted the way Authy does
+  (made with OpenSSL), not yet against a real export from Twilio.
 - Counter-based codes (HOTP) aren't supported, only time-based ones (TOTP,
   which is what nearly every site uses). Steam's own code format isn't
   either.

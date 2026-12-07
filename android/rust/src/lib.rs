@@ -81,6 +81,16 @@ pub struct CodeView {
     pub remaining: u64,
 }
 
+/// What an import did.
+#[derive(uniffi::Record)]
+pub struct Imported {
+    pub added: u32,
+    /// Already in PawKey (same secret).
+    pub already: u32,
+    /// Couldn't be read (not TOTP, or not decryptable).
+    pub skipped: u32,
+}
+
 #[derive(uniffi::Record, Clone)]
 pub struct SyncLogin {
     pub service: String,
@@ -183,6 +193,12 @@ pub fn read_qr(width: u32, height: u32, grey: Vec<u8>) -> Vec<String> {
 #[uniffi::export]
 pub fn parse_link(uri: String) -> Result<AccountView, PawError> {
     totp::parse_otpauth(&uri).map(|a| AccountView::from(&a)).map_err(failed)
+}
+
+/// Does this Authy export need the backup password? (Not the rooted phone's file.)
+#[uniffi::export]
+pub fn authy_needs_password(text: String) -> bool {
+    pawkey_core::authy::needs_password(&text)
 }
 
 #[uniffi::export]
@@ -288,6 +304,23 @@ impl Session {
         acc.period = period;
         acc.algo = Algo::parse(&algorithm).ok_or_else(|| failed("Unsupported algorithm"))?;
         self.add(acc, &issuer, &name)
+    }
+
+    /// Adds the accounts in an Authy export (see `pawkey_core::authy`)
+    /// that aren't here yet. `password`: the Authy backup password.
+    pub fn import_authy(&self, text: String, password: String) -> Result<Imported, PawError> {
+        let text = zeroize::Zeroizing::new(text);
+        let password = zeroize::Zeroizing::new(password);
+        let found = pawkey_core::authy::read(&text, &password).map_err(failed)?;
+        let total = found.accounts.len();
+        let skipped = found.skipped as u32;
+        let added = self.change(|v| {
+            let new = pawkey_core::authy::new_ones(&v.accounts, found.accounts);
+            let n = new.len();
+            v.accounts.extend(new);
+            Ok(n)
+        })?;
+        Ok(Imported { added: added as u32, already: (total - added) as u32, skipped })
     }
 
     pub fn delete(&self, uid: String) -> Result<(), PawError> {

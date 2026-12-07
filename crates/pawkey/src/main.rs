@@ -17,6 +17,7 @@ use pawkey_core::totp::{self, Account, Algo};
 use pawkey_core::vault::{self, Vault};
 use zeroize::Zeroizing;
 
+mod importing;
 mod syncing;
 
 const APP_ID: &str = "io.github.anti_ghostsec.PawKey";
@@ -346,6 +347,7 @@ impl App {
         let menu = gio::Menu::new();
         menu.append(Some("Dark theme"), Some("win.dark"));
         menu.append(Some("Sync…"), Some("win.sync"));
+        menu.append(Some("Import from Authy…"), Some("win.import-authy"));
         menu.append(Some("Change password or keyfiles…"), Some("win.change-password"));
         menu.append(Some("About PawKey"), Some("win.about"));
         let menu_btn = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).build();
@@ -550,6 +552,14 @@ impl App {
             }),
         );
         add_action("about", Box::new(|a| a.about()));
+        add_action(
+            "import-authy",
+            Box::new(|a| {
+                if a.vault.borrow().is_some() {
+                    a.authy_dialog()
+                }
+            }),
+        );
         add_action(
             "sync",
             Box::new(|a| {
@@ -1284,6 +1294,27 @@ mod tests {
         assert_eq!(app.list_stack.visible_child_name().as_deref(), Some("list"));
         let on_screen = app.rows.borrow()[0].code.text().to_string();
         assert!(on_screen == expect || now() % 30 == 0, "shows {on_screen}, expected {expect}");
+
+        // Import from Authy: the rooted phone's file, then the same again.
+        let xml = "<map><string name=\"k\">[{&quot;decryptedSecret&quot;:&quot;GEZDGNBVGY3TQOJQ&quot;,&quot;digits&quot;:6,&quot;name&quot;:&quot;Imported&quot;}]</string></map>";
+        let msg = app.add_imported(pawkey_core::authy::read(xml, "").unwrap()).unwrap();
+        assert!(msg.starts_with("Imported 1 account"), "{msg}");
+        assert_eq!(app.rows.borrow().len(), 2);
+        let msg = app.add_imported(pawkey_core::authy::read(xml, "").unwrap()).unwrap();
+        assert!(msg.starts_with("Nothing new"), "{msg}");
+        let gone = app.vault.borrow_mut().as_mut().unwrap().accounts.pop().unwrap();
+        assert_eq!(gone.issuer, "Imported");
+        assert!(app.save_or(|_| ()));
+        app.rebuild();
+        WidgetExt::activate_action(&app.window, "win.import-authy", None).unwrap();
+        assert!(spin_until(|| gtk::Window::list_toplevels()
+            .iter()
+            .any(|w| w.downcast_ref::<gtk::Window>().and_then(|w| w.title()).as_deref() == Some("Import from Authy"))));
+        for w in gtk::Window::list_toplevels() {
+            if let Some(w) = w.downcast_ref::<gtk::Window>().filter(|w| w.title().as_deref() == Some("Import from Authy")) {
+                w.close();
+            }
+        }
 
         // Lock: secrets gone from the window; a wrong password is refused.
         app.lock();

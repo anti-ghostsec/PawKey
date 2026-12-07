@@ -51,6 +51,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import uniffi.pawkey_ffi.AccountView
+import uniffi.pawkey_ffi.authyNeedsPassword
 import uniffi.pawkey_ffi.PawException
 import uniffi.pawkey_ffi.Session
 import uniffi.pawkey_ffi.SyncLogin
@@ -82,6 +83,9 @@ class MainActivity : Activity() {
         fun nextSyncCheck() = 45_000L + java.security.SecureRandom().nextInt(75_000)
         const val REQ_CAMERA = 1
         const val REQ_PICTURE = 2
+        const val REQ_AUTHY = 3
+        /** Bigger than any export of 2FA tokens. */
+        const val MAX_IMPORT = 8 shl 20
 
         // Kept across the activity being remade (the theme switch); wiped on lock.
         private var session: Session? = null
@@ -102,6 +106,7 @@ class MainActivity : Activity() {
     private var stoppedAt = 0L
     private var pendingLink: String? = null
     private var onPicture: ((String) -> Unit)? = null
+    private var onAuthyFile: ((String) -> Unit)? = null
     private var onCamera: (() -> Unit)? = null
 
     // The list.
@@ -378,6 +383,7 @@ class MainActivity : Activity() {
         dialogs.clear()
         scanner?.close()
         scanner = null
+        onAuthyFile = null
         wipe()
         rows.clear()
         showLock()
@@ -631,6 +637,7 @@ class MainActivity : Activity() {
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(code, result, data)
+        if (code == REQ_AUTHY) return authyFile(result, data?.data)
         if (code != REQ_PICTURE) return
         val done = onPicture
         onPicture = null
@@ -670,6 +677,7 @@ class MainActivity : Activity() {
     private fun menu(anchor: View) {
         val m = PopupMenu(this, anchor)
         m.menu.add(0, 1, 0, "Sync…")
+        m.menu.add(0, 6, 1, "Import from Authy…")
         m.menu.add(0, 2, 1, "Dark theme").apply { isCheckable = true; isChecked = prefs.getBoolean("dark", true) }
         m.menu.add(0, 3, 2, "Change password…")
         m.menu.add(0, 4, 3, "Lock")
@@ -679,6 +687,7 @@ class MainActivity : Activity() {
                 1 -> syncDialog()
                 2 -> { prefs.edit().putBoolean("dark", !prefs.getBoolean("dark", true)).apply(); recreate() }
                 3 -> passwordDialog()
+                6 -> authyDialog()
                 4 -> lock()
                 5 -> AlertDialog.Builder(this).setTitle("PawKey ${packageManager.getPackageInfo(packageName, 0).versionName}")
                     .setMessage("Two-factor codes, kept in an encrypted vault.\n\nMIT or Apache-2.0, as you prefer.\nhttps://github.com/anti-ghostsec/PawKey")
@@ -687,6 +696,90 @@ class MainActivity : Activity() {
             true
         }
         m.show()
+    }
+
+    // ------------------------------------------------------------ import
+
+    private fun authyFile(result: Int, uri: Uri?) {
+        val done = onAuthyFile
+        onAuthyFile = null
+        if (result != RESULT_OK || uri == null || done == null) return
+        bg({
+            contentResolver.openInputStream(uri)!!.use { input ->
+                val bytes = input.readNBytesCompat(MAX_IMPORT + 1)
+                if (bytes.size > MAX_IMPORT) throw Exception("That file is too big to be an Authy export.")
+                val text = String(bytes, Charsets.UTF_8)
+                bytes.fill(0)
+                text
+            }
+        }) { r -> r.onSuccess(done).onFailure { toast(it.message ?: "PawKey couldn't read that file.") } }
+    }
+
+    private fun java.io.InputStream.readNBytesCompat(max: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        while (out.size() <= max) {
+            val n = read(buf)
+            if (n < 0) break
+            out.write(buf, 0, n)
+        }
+        buf.fill(0)
+        return out.toByteArray()
+    }
+
+    private fun authyDialog() {
+        val s = session ?: return
+        val v = vbox(20)
+        v.add(text("Authy can't export, but Twilio sends your tokens if you ask for your data: email its privacy team for a copy of your Authy data (a GDPR access request). You get a CSV of locked secrets, which your Authy backup password opens.\n\nPawKey also reads Authy's token list (JSON) and its file from a rooted phone (com.authy.storage.tokens.authenticator.xml).", 15f, p.dim), 0)
+        val pick = button("Choose the file…")
+        val pw = edit("Authy backup password", password = true)
+        val err = errorText()
+        v.add(pick)
+        v.add(pw)
+        v.add(err)
+        var file: String? = null
+        pick.setOnClickListener {
+            onAuthyFile = { t ->
+                file = t
+                pw.visibility = if (authyNeedsPassword(t)) View.VISIBLE else View.GONE
+                pick.text = "File chosen"
+                err.show("")
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), REQ_AUTHY)
+        }
+        val d = AlertDialog.Builder(this).setTitle("Import from Authy").setView(ScrollView(this).apply { addView(v) })
+            .setNegativeButton("Cancel", null).setPositiveButton("Import", null).create()
+        d.setOnShowListener {
+            val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
+            ok.setOnClickListener {
+                val t = file ?: return@setOnClickListener err.show("Choose the file first.")
+                val password = pw.text.toString()
+                ok.isEnabled = false
+                err.show("Reading…")
+                bg({ s.importAuthy(t, password) }) { r ->
+                    ok.isEnabled = true
+                    r.onSuccess { done ->
+                        file = null
+                        d.dismiss()
+                        renderList()
+                        if (done.added > 0u) syncSoon(false)
+                        var msg = when (done.added) {
+                            0u -> "Nothing new: those accounts are already in PawKey."
+                            1u -> "Imported 1 account from Authy."
+                            else -> "Imported ${done.added} accounts from Authy."
+                        }
+                        if (done.added > 0u && done.already > 0u) msg += " ${done.already} were already here."
+                        if (done.skipped > 0u) msg += " ${done.skipped} couldn't be read."
+                        AlertDialog.Builder(this).setTitle("Import from Authy")
+                            .setMessage("$msg\n\nCheck that a code or two works before you remove Authy. Then delete the export file: anyone who gets it, with your backup password, has your secrets.")
+                            .setPositiveButton("OK", null).open()
+                    }.onFailure { err.show(message(it)) }
+                }
+            }
+        }
+        guard(d as Dialog)
+        d.show()
     }
 
     private fun passwordDialog() {

@@ -1,5 +1,6 @@
 //! PawKey's insides, kept apart from the window so they can be tested alone.
 
+pub mod authy;
 pub mod keyfile;
 pub mod qr;
 pub mod sync;
