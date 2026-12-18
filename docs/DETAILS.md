@@ -187,6 +187,9 @@ in as 7-digit, 10-second codes.
   the Windows build isn't Authenticode-signed, the macOS one isn't
   notarized, and the Linux one has no separate signature.
 - No keyfiles on Android yet.
+- Saved passwords are on the desktops only: the Android app keeps them in
+  the vault but doesn't show them yet, and sync doesn't carry them (nor
+  read Wisp's saved logins) yet. They aren't filled into websites.
 
 ## Building
 

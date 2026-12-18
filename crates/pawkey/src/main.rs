@@ -18,6 +18,7 @@ use pawkey_core::vault::{self, Vault};
 use zeroize::Zeroizing;
 
 mod importing;
+mod passwords;
 mod syncing;
 
 const APP_ID: &str = "io.github.anti_ghostsec.PawKey";
@@ -50,6 +51,7 @@ const CSS: &str = "
 .heading-big { font-size: 18pt; font-weight: bold; }
 .dim { opacity: 0.65; }
 .error-text { color: @error_color; }
+.login-label { font-weight: bold; }
 ";
 
 /// Dark is the default; this file's being there means light.
@@ -305,6 +307,13 @@ struct Inner {
     list: gtk::ListBox,
     list_stack: gtk::Stack,
     search: gtk::SearchEntry,
+    /// Codes or Passwords: the two tabs.
+    pages: gtk::Stack,
+    // The passwords.
+    logins_list: gtk::ListBox,
+    logins_stack: gtk::Stack,
+    /// Each login row's search text and uid, in the list's order.
+    login_rows: RefCell<Vec<(String, String)>>,
     toast: gtk::Revealer,
     toast_label: gtk::Label,
     toast_gen: Cell<u32>,
@@ -336,10 +345,12 @@ impl App {
         // manager draws the frame and its buttons.
         let toolbar_start = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let toolbar_end = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let toolbar = gtk::CenterBox::builder().start_widget(&toolbar_start).end_widget(&toolbar_end).build();
+        let pages = gtk::Stack::builder().transition_type(gtk::StackTransitionType::SlideLeftRight).vexpand(true).build();
+        let switcher = gtk::StackSwitcher::builder().stack(&pages).build();
+        let toolbar = gtk::CenterBox::builder().start_widget(&toolbar_start).center_widget(&switcher).end_widget(&toolbar_end).build();
         toolbar.add_css_class("toolbar");
         let add_btn = gtk::Button::from_icon_name("list-add-symbolic");
-        add_btn.set_tooltip_text(Some(&format!("Add an account ({MOD}N)")));
+        add_btn.set_tooltip_text(Some(&format!("Add an account or password ({MOD}N)")));
         add_btn.set_action_name(Some("win.add"));
         let lock_btn = gtk::Button::from_icon_name("system-lock-screen-symbolic");
         lock_btn.set_tooltip_text(Some(&format!("Lock ({MOD}L)")));
@@ -421,8 +432,37 @@ impl App {
         let list_stack = gtk::Stack::new();
         list_stack.add_named(&scroller, Some("list"));
         list_stack.add_named(&empty, Some("empty"));
+        list_stack.set_vexpand(true);
+
+        // The passwords.
+        let logins_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .valign(gtk::Align::Start)
+            .margin_top(12)
+            .margin_bottom(12)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        logins_list.add_css_class("boxed-list");
+        logins_list.add_css_class("frame");
+        let logins_scroller = gtk::ScrolledWindow::builder().vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).child(&logins_list).build();
+        let logins_empty = gtk::Label::builder()
+            .label(
+                "No passwords yet.\n\nClick + to save one: a label, the site's\naddress and the password. Click a saved\none to copy its password.",
+            )
+            .justify(gtk::Justification::Center)
+            .vexpand(true)
+            .build();
+        logins_empty.add_css_class("dim");
+        let logins_stack = gtk::Stack::new();
+        logins_stack.add_named(&logins_scroller, Some("list"));
+        logins_stack.add_named(&logins_empty, Some("empty"));
+        logins_stack.set_vexpand(true);
+
+        pages.add_titled(&list_stack, Some("codes"), "Codes");
+        pages.add_titled(&logins_stack, Some("passwords"), "Passwords");
         main_page.append(&search);
-        main_page.append(&list_stack);
+        main_page.append(&pages);
 
         let toast_label = gtk::Label::new(None);
         let toast = gtk::Revealer::builder()
@@ -466,6 +506,10 @@ impl App {
             list,
             list_stack,
             search,
+            pages,
+            logins_list,
+            logins_stack,
+            login_rows: RefCell::default(),
             toast,
             toast_label,
             toast_gen: Cell::new(0),
@@ -504,9 +548,24 @@ impl App {
             q.is_empty() || a.rows.try_borrow().ok().and_then(|r| r.get(row.index() as usize).map(|r| r.haystack.contains(&q))).unwrap_or(true)
         });
         let a = self.clone();
-        self.search.connect_search_changed(move |_| a.list.invalidate_filter());
+        self.logins_list.set_filter_func(move |row| {
+            let q = a.search.text().to_lowercase();
+            q.is_empty() || a.login_rows.try_borrow().ok().and_then(|r| r.get(row.index() as usize).map(|r| r.0.contains(&q))).unwrap_or(true)
+        });
+        let a = self.clone();
+        self.search.connect_search_changed(move |_| {
+            a.list.invalidate_filter();
+            a.logins_list.invalidate_filter();
+        });
         let a = self.clone();
         self.list.connect_row_activated(move |_, row| a.copy(row.index() as usize));
+        let a = self.clone();
+        self.logins_list.connect_row_activated(move |_, row| {
+            let uid = a.login_rows.borrow().get(row.index() as usize).map(|r| r.1.clone());
+            if let Some(uid) = uid {
+                a.copy_login(&uid, false);
+            }
+        });
 
         // Pictures of QR codes dropped on the list.
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
@@ -537,7 +596,12 @@ impl App {
         add_action(
             "add",
             Box::new(|a| {
-                if a.vault.borrow().is_some() {
+                if a.vault.borrow().is_none() {
+                    return;
+                }
+                if a.pages.visible_child_name().as_deref() == Some("passwords") {
+                    a.login_dialog(None)
+                } else {
                     a.add_dialog(None)
                 }
             }),
@@ -741,6 +805,8 @@ impl App {
         self.sync.forget();
         self.rows.borrow_mut().clear();
         self.list.remove_all();
+        self.login_rows.borrow_mut().clear();
+        self.logins_list.remove_all();
         // Which keyfiles were used is a secret too: chosen again on unlock.
         self.keyfiles.set(Vec::new());
         self.show_locked();
@@ -792,6 +858,7 @@ impl App {
             self.list.append(&w);
         }
         self.list_stack.set_visible_child_name(if any { "list" } else { "empty" });
+        self.rebuild_logins();
         self.tick();
     }
 
@@ -1236,6 +1303,7 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pawkey_core::logins::Login;
 
     fn shown(w: &impl IsA<gtk::Widget>) -> bool {
         w.property::<bool>("visible")
@@ -1341,6 +1409,8 @@ mod tests {
         app.list.invalidate_filter();
         assert!(app.list.row_at_index(0).unwrap().is_child_visible());
 
+        passwords::tests::passwords_tab(&app);
+
         // PAWKEY_TEST_SHOT=DIR saves pictures of the window (dark, with codes) there.
         if let Some(shots) = std::env::var_os("PAWKEY_TEST_SHOT").map(PathBuf::from) {
             set_dark(true);
@@ -1362,6 +1432,19 @@ mod tests {
             };
             let save = |name: &str| save_window(app.window.upcast_ref(), name);
             save("list.png");
+            {
+                let mut v = app.vault.borrow_mut();
+                let v = v.as_mut().unwrap();
+                v.logins.push(Login::new("Work email", "mail.example.com", "me@example.com", "pw").unwrap());
+                v.logins.push(Login::new("", "github.com", "octo-cat", "pw").unwrap());
+                v.logins.push(Login::new("Home Wi-Fi", "", "", "pw").unwrap());
+            }
+            app.rebuild();
+            app.pages.set_visible_child_name("passwords");
+            save("passwords.png");
+            app.pages.set_visible_child_name("codes");
+            app.vault.borrow_mut().as_mut().unwrap().logins.clear();
+            app.rebuild();
             let top = |title: &str| {
                 gtk::Window::list_toplevels()
                     .into_iter()

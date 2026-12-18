@@ -21,6 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 use serde::{Deserialize, Serialize};
 
 use crate::keyfile;
+use crate::logins::Login;
 use crate::sync::SyncState;
 use crate::totp::{self, Account};
 
@@ -134,6 +135,8 @@ pub struct Vault {
     salt: [u8; SALT],
     key: Zeroizing<[u8; vaultkit::KEY]>,
     pub accounts: Vec<Account>,
+    /// The Passwords tab's logins.
+    pub logins: Vec<Login>,
     pub sync: SyncState,
 }
 
@@ -141,6 +144,7 @@ pub struct Vault {
 #[derive(Serialize)]
 struct ContentsRef<'a> {
     accounts: &'a [Account],
+    logins: &'a [Login],
     sync: &'a SyncState,
 }
 
@@ -149,6 +153,8 @@ struct ContentsRef<'a> {
 enum Contents {
     Full {
         accounts: Vec<Account>,
+        #[serde(default)]
+        logins: Vec<Login>,
         #[serde(default)]
         sync: SyncState,
     },
@@ -164,8 +170,14 @@ impl Vault {
         }
         let mut salt = [0u8; SALT];
         vaultkit::random_bytes(&mut salt)?;
-        let vault =
-            Vault { path: path.to_path_buf(), key: derive(password, &salt, keyfiles)?, salt, accounts: Vec::new(), sync: SyncState::default() };
+        let vault = Vault {
+            path: path.to_path_buf(),
+            key: derive(password, &salt, keyfiles)?,
+            salt,
+            accounts: Vec::new(),
+            logins: Vec::new(),
+            sync: SyncState::default(),
+        };
         vault.save()?;
         Ok(vault)
     }
@@ -179,14 +191,17 @@ impl Vault {
         let key = derive(password, &salt, keyfiles)?;
         let plain = vaultkit::open(&key, &aad(&salt), &bytes[SALT..])?;
         let contents = serde_json::from_slice(&plain).map_err(|e| Error::Other(format!("The vault opened but its contents are damaged: {e}")))?;
-        let (mut accounts, sync) = match contents {
-            Contents::Full { accounts, sync } => (accounts, sync),
-            Contents::Accounts(accounts) => (accounts, SyncState::default()),
+        let (mut accounts, mut logins, sync) = match contents {
+            Contents::Full { accounts, logins, sync } => (accounts, logins, sync),
+            Contents::Accounts(accounts) => (accounts, Vec::new(), SyncState::default()),
         };
         for a in accounts.iter_mut().filter(|a| a.uid.is_empty()) {
             a.uid = totp::new_uid();
         }
-        Ok(Vault { path: path.to_path_buf(), salt, key, accounts, sync })
+        for l in logins.iter_mut().filter(|l| l.uid.is_empty()) {
+            l.uid = totp::new_uid();
+        }
+        Ok(Vault { path: path.to_path_buf(), salt, key, accounts, logins, sync })
     }
 
     pub fn path(&self) -> &Path {
@@ -194,8 +209,10 @@ impl Vault {
     }
 
     pub fn save(&self) -> Result<()> {
-        let mut plain =
-            Zeroizing::new(serde_json::to_vec(&ContentsRef { accounts: &self.accounts, sync: &self.sync }).map_err(|e| Error::Other(e.to_string()))?);
+        let mut plain = Zeroizing::new(
+            serde_json::to_vec(&ContentsRef { accounts: &self.accounts, logins: &self.logins, sync: &self.sync })
+                .map_err(|e| Error::Other(e.to_string()))?,
+        );
         // JSON allows trailing whitespace, so spaces pad it.
         let padded = plain.len().div_ceil(PAD).max(1) * PAD;
         plain.resize(padded, b' ');
@@ -264,13 +281,18 @@ mod tests {
         v.accounts.push(Account::new("Example", "me", "JBSWY3DPEHPK3PXP").unwrap());
         v.save().unwrap();
 
+        v.logins.push(crate::logins::Login::new("Bank", "bank.example", "me", "correct horse").unwrap());
+        v.save().unwrap();
+
         let v2 = Vault::open(&path, b"hunter2", None).unwrap();
         assert_eq!(v2.accounts, v.accounts);
+        assert_eq!(v2.logins, v.logins);
         assert!(matches!(Vault::open(&path, b"hunter3", None), Err(Error::WrongPassword)));
 
         let raw = fs::read(&path).unwrap();
         assert!(!raw.windows(16).any(|w| w == b"JBSWY3DPEHPK3PXP"), "secret on disk in the clear");
         assert!(!raw.windows(7).any(|w| w == b"Example"), "issuer on disk in the clear");
+        assert!(!raw.windows(13).any(|w| w == b"correct horse"), "password on disk in the clear");
         assert_eq!((raw.len() - SALT - vaultkit::NONCE - vaultkit::TAG) % PAD, 0, "padded");
         fs::remove_dir_all(path.parent().unwrap()).ok();
     }

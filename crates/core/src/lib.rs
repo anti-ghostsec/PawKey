@@ -2,6 +2,7 @@
 
 pub mod authy;
 pub mod keyfile;
+pub mod logins;
 pub mod qr;
 pub mod sync;
 pub mod totp;
