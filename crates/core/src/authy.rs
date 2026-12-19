@@ -169,7 +169,7 @@ fn names(issuer: &str, name: &str, original: &str) -> (String, String) {
     };
     let who = if let Some((_, w)) = split(name).filter(|(_, w)| !w.is_empty()) {
         w
-    } else if !name.is_empty() && name != service {
+    } else if !name.is_empty() && name != service && split(name).is_none() {
         name.to_string()
     } else if let Some((_, w)) = from_original.filter(|(_, w)| !w.is_empty()) {
         w
@@ -462,6 +462,10 @@ mod tests {
         // Each line quoted whole, and a space after a comma in the header.
         let quoted = format!("\"name, encrypted_seed,salt,iv\"\n\"Google,{SEED2},otherSalt,\"\n");
         assert_eq!(read(&quoted, PW).unwrap().accounts[0].secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        // Twilio's own: lines quoted whole, "Service:" with nothing after the colon.
+        let twilio = format!("\"name,encrypted_seed,salt,iv\"\n\"Google:,{SEED2},otherSalt,\"\n");
+        let a = &read(&twilio, PW).unwrap().accounts[0];
+        assert_eq!((a.issuer.as_str(), a.name.as_str()), ("Google", ""));
         // A title line first, and semicolons.
         let semi = format!("Authy tokens\r\nname;encrypted_seed;salt;iv\r\nGoogle;{SEED2};otherSalt;\r\n");
         assert_eq!(read(&semi, PW).unwrap().accounts[0].secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
