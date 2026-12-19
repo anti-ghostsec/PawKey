@@ -223,6 +223,14 @@ fn b64_or_hex(s: &str) -> Option<Vec<u8>> {
 
 fn parse(text: &str) -> Result<Vec<Token>, String> {
     let t = text.trim_start_matches('\u{feff}').trim();
+    // UTF-16 read as UTF-8 leaves a NUL after every ASCII letter.
+    let no_nuls;
+    let t = if t.contains('\0') {
+        no_nuls = t.replace('\0', "");
+        no_nuls.trim_start_matches(['\u{feff}', '\u{fffd}']).trim()
+    } else {
+        t
+    };
     if t.starts_with('<') {
         return from_xml(t);
     }
@@ -345,7 +353,13 @@ fn unescape_xml(s: &str) -> String {
 /// Twilio's data export: a header with at least `encrypted_seed` and
 /// `salt`, and `name` and `iv` if there.
 fn from_csv(t: &str) -> Result<Vec<Token>, String> {
-    let mut rows = csv_rows(t).into_iter();
+    let mut rows = csv_rows(t);
+    // Spreadsheets sometimes save each whole line as one quoted field.
+    if rows.first().is_some_and(|h| h.len() == 1 && h[0].contains(',')) {
+        let unwrapped: Vec<String> = rows.iter().map(|r| r.join(",")).collect();
+        rows = csv_rows(&unwrapped.join("\n"));
+    }
+    let mut rows = rows.into_iter();
     let header: Vec<String> = rows.next().unwrap_or_default().iter().map(|h| h.trim().to_ascii_lowercase()).collect();
     let col = |names: &[&str]| header.iter().position(|h| names.contains(&h.as_str()));
     let (Some(seed), Some(salt)) = (col(&["encrypted_seed", "encryptedseed", "seed"]), col(&["salt"])) else {
@@ -430,6 +444,10 @@ mod tests {
         assert_eq!(f.accounts[1].secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
         assert!(read(&csv, "wrong password").unwrap_err().contains("backup password"));
         assert!(read(&csv, "").unwrap_err().contains("backup password"));
+
+        // Each line quoted whole, and a space after a comma in the header.
+        let quoted = format!("\"name, encrypted_seed,salt,iv\"\n\"Google,{SEED2},otherSalt,\"\n");
+        assert_eq!(read(&quoted, PW).unwrap().accounts[0].secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
     }
 
     #[test]

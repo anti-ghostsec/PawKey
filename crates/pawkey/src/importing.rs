@@ -35,7 +35,7 @@ impl App {
                 let Ok(picked) = fd.open_future(Some(&w2)).await else { return };
                 let read = match picked.load_bytes_future().await {
                     Ok((bytes, _)) if bytes.len() > MAX_FILE => Err("That file is too big to be an Authy export."),
-                    Ok((bytes, _)) => String::from_utf8(bytes.to_vec()).map_err(|_| "That file isn't text, so it isn't an Authy export."),
+                    Ok((bytes, _)) => text_of(&bytes).ok_or("That file isn't text, so it isn't an Authy export."),
                     Err(_) => Err("PawKey couldn't read that file."),
                 };
                 match read {
@@ -118,5 +118,19 @@ impl App {
         }
         self.rebuild();
         Some(msg)
+    }
+}
+
+/// UTF-8, or UTF-16 with a byte order mark (as Windows tools often save).
+fn text_of(b: &[u8]) -> Option<String> {
+    let utf16 = |le: bool| {
+        let units: Vec<u16> =
+            b[2..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16(&units).ok()
+    };
+    match b {
+        [0xff, 0xfe, ..] => utf16(true),
+        [0xfe, 0xff, ..] => utf16(false),
+        _ => String::from_utf8(b.to_vec()).ok(),
     }
 }
