@@ -353,18 +353,32 @@ fn unescape_xml(s: &str) -> String {
 /// Twilio's data export: a header with at least `encrypted_seed` and
 /// `salt`, and `name` and `iv` if there.
 fn from_csv(t: &str) -> Result<Vec<Token>, String> {
-    let mut rows = csv_rows(t);
-    // Spreadsheets sometimes save each whole line as one quoted field.
-    if rows.first().is_some_and(|h| h.len() == 1 && h[0].contains(',')) {
-        let unwrapped: Vec<String> = rows.iter().map(|r| r.join(",")).collect();
-        rows = csv_rows(&unwrapped.join("\n"));
+    let is_header = |r: &Vec<String>| {
+        let h: Vec<String> = r.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+        h.iter().any(|c| ["encrypted_seed", "encryptedseed", "seed"].contains(&c.as_str())) && h.iter().any(|c| c == "salt")
+    };
+    // Commas, or what some spreadsheets save instead; lines may be quoted
+    // whole; a title line or two may come before the column names.
+    let mut found = None;
+    'search: for sep in [',', ';', '\t'] {
+        let mut rows = csv_rows(t, sep);
+        if rows.iter().take(10).any(|r| r.len() == 1 && r[0].contains(sep)) {
+            let unwrapped: Vec<String> = rows.iter().map(|r| r.join(&sep.to_string())).collect();
+            rows = csv_rows(&unwrapped.join("\n"), sep);
+        }
+        if let Some(i) = rows.iter().take(10).position(is_header) {
+            found = Some(rows.split_off(i));
+            break 'search;
+        }
     }
+    let Some(rows) = found else {
+        return Err("That file isn't one PawKey can read as Authy's. It reads Twilio's data export (a CSV with encrypted_seed and salt), Authy's token list (JSON), or Authy's file from a rooted phone.".into());
+    };
     let mut rows = rows.into_iter();
     let header: Vec<String> = rows.next().unwrap_or_default().iter().map(|h| h.trim().to_ascii_lowercase()).collect();
     let col = |names: &[&str]| header.iter().position(|h| names.contains(&h.as_str()));
-    let (Some(seed), Some(salt)) = (col(&["encrypted_seed", "encryptedseed", "seed"]), col(&["salt"])) else {
-        return Err("That file isn't one PawKey can read as Authy's. It reads Twilio's data export (a CSV with encrypted_seed and salt), Authy's token list (JSON), or Authy's file from a rooted phone.".into());
-    };
+    // is_header made sure both are there.
+    let (seed, salt) = (col(&["encrypted_seed", "encryptedseed", "seed"]).unwrap_or(0), col(&["salt"]).unwrap_or(0));
     let (name, iv) = (col(&["name"]), col(&["iv", "unique_iv"]));
     let (issuer, digits, rounds) = (col(&["issuer"]), col(&["digits"]), col(&["key_derivation_iterations", "iterations"]));
     let get = |r: &Vec<String>, c: Option<usize>| c.and_then(|c| r.get(c)).map(|s| s.trim().to_string()).unwrap_or_default();
@@ -385,7 +399,7 @@ fn from_csv(t: &str) -> Result<Vec<Token>, String> {
 }
 
 /// RFC 4180: quoted fields, doubled quotes, commas and newlines in quotes.
-fn csv_rows(t: &str) -> Vec<Vec<String>> {
+fn csv_rows(t: &str, sep: char) -> Vec<Vec<String>> {
     let (mut rows, mut row, mut field) = (Vec::new(), Vec::new(), String::new());
     let mut quoted = false;
     let mut chars = t.chars().peekable();
@@ -398,7 +412,7 @@ fn csv_rows(t: &str) -> Vec<Vec<String>> {
             (true, '"') => quoted = false,
             (true, c) => field.push(c),
             (false, '"') => quoted = true,
-            (false, ',') => row.push(std::mem::take(&mut field)),
+            (false, c) if c == sep => row.push(std::mem::take(&mut field)),
             (false, '\r') => {}
             (false, '\n') => {
                 row.push(std::mem::take(&mut field));
@@ -448,6 +462,10 @@ mod tests {
         // Each line quoted whole, and a space after a comma in the header.
         let quoted = format!("\"name, encrypted_seed,salt,iv\"\n\"Google,{SEED2},otherSalt,\"\n");
         assert_eq!(read(&quoted, PW).unwrap().accounts[0].secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        // A title line first, and semicolons.
+        let semi = format!("Authy tokens\r\nname;encrypted_seed;salt;iv\r\nGoogle;{SEED2};otherSalt;\r\n");
+        assert_eq!(read(&semi, PW).unwrap().accounts[0].secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        assert!(read("a,b\n1,2\n", PW).unwrap_err().contains("isn't one PawKey can read"));
     }
 
     #[test]
